@@ -6,4 +6,5 @@ google-generativeai
 pytz
 MetaTrader5
 streamlit_autorefresh
+st_autorefresh
 
