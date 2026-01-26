@@ -1,133 +1,247 @@
 import streamlit as st
 import MetaTrader5 as mt5
 import pandas as pd
-import numpy as np
 from datetime import datetime, time
 from streamlit_autorefresh import st_autorefresh
 
-# ================= إعداد الصفحة والستايل =================
-st.set_page_config(page_title="Gold Dakoush AI", page_icon="🟡", layout="wide")
-st_autorefresh(interval=2000, key="refresh")
+# ================= PAGE =================
+st.set_page_config(
+    page_title="Gold Dakoush AI",
+    page_icon="🟡",
+    layout="wide"
+)
 
+st_autorefresh(interval=1000, key="refresh")
+
+# ================= STYLE =================
 st.markdown("""
 <style>
-    body { background:#0b0e11; color:white; }
-    .panel { background:#12161c; padding:15px; border-radius:12px; border: 1px solid #2d333b; text-align:center; }
-    .big { font-size:24px; font-weight:800; }
-    .ticker { background: #1e2329; padding: 12px; border-radius: 8px; border-left: 5px solid #00d4ff; margin-bottom: 15px; }
-    .entry-box { background:#002a3d; padding:10px; border-radius:8px; border: 1px solid #66ccff; color:#66ccff; }
-    .tp-box { background:#003d2b; padding:10px; border-radius:8px; border: 1px solid #00ff99; color:#00ff99; }
-    .sl-box { background:#3d0000; padding:10px; border-radius:8px; border: 1px solid #ff5c5c; color:#ff5c5c; }
-    .session-badge { background:#1f2329; color:#cccccc; padding:5px 12px; border-radius:10px; font-size:13px; border: 1px solid #333; }
+body { background:#0b0e11; color:white; }
+.panel {
+    background:#12161c;
+    padding:18px;
+    border-radius:16px;
+    box-shadow:0 0 15px rgba(0,0,0,0.45);
+}
+.big { font-size:34px; font-weight:800; }
+.buy { color:#00ff99; }
+.sell { color:#ff5c5c; }
+.wait { color:#cccccc; }
+.badge {
+    padding:8px 16px;
+    border-radius:20px;
+    font-size:14px;
+    display:inline-block;
+}
+.green { background:#003d2b; color:#00ff99; }
+.red { background:#3d0000; color:#ff5c5c; }
+.yellow { background:#3d3300; color:#ffaa00; }
+.blue { background:#002a3d; color:#66ccff; }
+.gray { background:#1f2329; color:#cccccc; }
 </style>
 """, unsafe_allow_html=True)
 
-# ================= الاتصال بـ MT5 =================
-if not mt5.initialize():
-    st.error("❌ Connection Failed | فشل الاتصال")
+# ================= ALERT =================
+def browser_alert(msg):
+    st.markdown(f"<script>alert('{msg}');</script>", unsafe_allow_html=True)
+
+# ================= MT5 =================
+@st.cache_resource
+def init_mt5():
+    return mt5.initialize()
+
+if not init_mt5():
+    st.error("❌ فشل الاتصال بـ MT5")
     st.stop()
 
 SYMBOL = "XAUUSD"
 mt5.symbol_select(SYMBOL, True)
 
-# ================= محرك البيانات الهجين (M5, M15, H1) =================
-def get_data(tf, bars=200):
-    d = mt5.copy_rates_from_pos(SYMBOL, tf, 0, bars)
-    return pd.DataFrame(d) if d is not None else pd.DataFrame()
+# ================= DATA =================
+def rates(tf, bars=300):
+    data = mt5.copy_rates_from_pos(SYMBOL, tf, 0, bars)
+    if data is None:
+        return pd.DataFrame()
+    return pd.DataFrame(data)
 
-m5 = get_data(mt5.TIMEFRAME_M5)
-m15 = get_data(mt5.TIMEFRAME_M15)
-h1 = get_data(mt5.TIMEFRAME_H1)
+def rsi(df, p=14):
+    d = df['close'].diff()
+    g = d.clip(lower=0).rolling(p).mean()
+    l = -d.clip(upper=0).rolling(p).mean()
+    rs = g / l.replace(0, 1e-9)
+    return (100 - 100 / (1 + rs)).iloc[-1]
+
+def atr(df, p=14):
+    return (df['high'] - df['low']).rolling(p).mean().iloc[-1]
+
 tick = mt5.symbol_info_tick(SYMBOL)
 price = tick.bid if tick else 0.0
 
-# حساب المؤشرات للفريمات الثلاثة
-rsi_m5 = (lambda d: (100 - 100 / (1 + (d['close'].diff().clip(lower=0).rolling(14).mean() / -d['close'].diff().clip(upper=0).rolling(14).mean()).replace(0, 1e-9))).iloc[-1])(m5)
-rsi_m15 = (lambda d: (100 - 100 / (1 + (d['close'].diff().clip(lower=0).rolling(14).mean() / -d['close'].diff().clip(upper=0).rolling(14).mean()).replace(0, 1e-9))).iloc[-1])(m15)
-ma_h1 = h1['close'].rolling(50).mean().iloc[-1]
+m5  = rates(mt5.TIMEFRAME_M5)
+m15 = rates(mt5.TIMEFRAME_M15)
+h1  = rates(mt5.TIMEFRAME_H1)
+
+if m15.empty or h1.empty:
+    st.warning("⏳ البيانات غير مكتملة بعد – انتظر قليلًا")
+    st.stop()
+
+rsi_m5  = rsi(m5)
+rsi_m15 = rsi(m15)
+atr_v   = atr(m15)
+
 ma_m15 = m15['close'].rolling(20).mean().iloc[-1]
-atr_v = (m15['high'] - m15['low']).rolling(14).mean().iloc[-1]
+ma_h1  = h1['close'].rolling(50).mean().iloc[-1]
 
-# ================= الجلسة والسيولة =================
+# ================= SESSION =================
 now = datetime.utcnow().time()
-if time(0,0) <= now < time(7,0): session, liq = ("Asia | آسيا", "Low | منخفضة")
-elif time(7,0) <= now < time(13,0): session, liq = ("London | لندن", "High | عالية")
-else: session, liq = ("NY | نيويورك", "Extreme | قصوى")
 
-# ================= ربط المؤشرات لاتخاذ القرار =================
-trend_h1 = "UP / صاعد" if price > ma_h1 else "DOWN / هابط"
-trend_m15 = "UP / صاعد" if price > ma_m15 else "DOWN / هابط"
+if time(0,0) <= now < time(7,0):
+    session = "آسيا"
+elif time(7,0) <= now < time(13,0):
+    session = "لندن"
+else:
+    session = "نيويورك"
 
-# منطق انتخاب التوصية (Hybrid Logic)
-decision = "WAIT / انتظار"
-ai_score = 50
+session_liquidity = session in ["لندن", "نيويورك"]
 
-# شروط الشراء: H1 صاعد + M15 صاعد + M5 ليس في تشبع شرائي
-if trend_h1 == "UP / صاعد" and trend_m15 == "UP / صاعد":
-    ai_score = 85
-    if rsi_m5 < 60: # نقطة دخول آمنة على M5
-        decision = "BUY / شراء"
+# ================= NEWS ENGINE (OPTION 4) =================
+big_events = [
+    {"name":"FED / FOMC","start":time(18,0),"end":time(19,0)},
+    {"name":"CPI / Inflation","start":time(13,30),"end":time(14,30)},
+    {"name":"Trump / Geopolitical","start":time(20,0),"end":time(21,0)}
+]
 
-# شروط البيع: H1 هابط + M15 هابط + M5 ليس في تشبع بيعي
-elif trend_h1 == "DOWN / هابط" and trend_m15 == "DOWN / هابط":
-    ai_score = 85
-    if rsi_m5 > 40: # نقطة دخول آمنة على M5
-        decision = "SELL / بيع"
+event_now = None
+for ev in big_events:
+    if ev["start"] <= now <= ev["end"]:
+        event_now = ev["name"]
+        break
 
-# ================= واجهة المستخدم UI =================
-st.title("🟡 DAKOUSH GOLD AI")
+after_news_wait = False
+if event_now is None:
+    last_m15_time = datetime.utcfromtimestamp(m15.iloc[-1]['time'])
+    if (datetime.utcnow() - last_m15_time).seconds < 900:
+        after_news_wait = False
 
-# صف الجلسة والسيولة
-st.markdown(f"<div style='display:flex; gap:10px; margin-bottom:10px;'><span class='session-badge'>Session: {session}</span><span class='session-badge'>Liquidity: {liq}</span></div>", unsafe_allow_html=True)
+high_news = event_now is not None
 
-# شريط التحليل الهجين
-st.markdown(f"<div class='ticker'>🔍 <b>Analysis (M5/M15/H1):</b> الترند العام {trend_h1} | فريم M15 {trend_m15} | RSI M5: {rsi_m5:.1f}</div>", unsafe_allow_html=True)
+# ================= TRAP DETECTION =================
+last = m15.iloc[-1]
+wick_down = min(last['open'], last['close']) - last['low']
+wick_up   = last['high'] - max(last['open'], last['close'])
+body = abs(last['close'] - last['open'])
 
-# المربعات الرئيسية
-c1, c2, c3, c4 = st.columns(4)
-c1.markdown(f"<div class='panel'>Price | السعر<div class='big' style='color:#00d4ff'>{price:.2f}</div></div>", unsafe_allow_html=True)
-c2.markdown(f"<div class='panel'>AI Win Score<div class='big' style='color:#00ff99'>{ai_score}%</div></div>", unsafe_allow_html=True)
-c3.markdown(f"<div class='panel'>RSI M15<div class='big'>{rsi_m15:.1f}</div></div>", unsafe_allow_html=True)
-c4.markdown(f"<div class='panel'>Status | الحالة<div class='big' style='color:#ffaa00'>{decision}</div></div>", unsafe_allow_html=True)
+bear_trap = wick_down > body * 1.6 and rsi_m15 > 45
+bull_trap = wick_up   > body * 1.6 and rsi_m15 < 55
 
-# ================= نظام التوصية ونقطة الدخول =================
-if "trade" not in st.session_state: st.session_state.trade = None
+# ================= AI ENGINE =================
+ai_conf = 50
+ai_notes = []
 
-if ("BUY" in decision or "SELL" in decision) and st.session_state.trade is None:
-    dist = atr_v * 1.8
+if session_liquidity:
+    ai_conf += 10
+    ai_notes.append("سيولة عالية")
+
+if abs(rsi_m15 - 50) > 10:
+    ai_conf += 10
+    ai_notes.append("زخم واضح")
+
+if bear_trap or bull_trap:
+    ai_conf -= 30
+    ai_notes.append("فخ سعري")
+
+if high_news:
+    ai_conf -= 50
+    ai_notes.append("حدث مؤثر جاري")
+
+ai_conf = max(0, min(100, ai_conf))
+
+# ================= TREND AUTHORITY =================
+trend = "محايد"
+if price > ma_h1:
+    trend = "صاعد"
+elif price < ma_h1:
+    trend = "هابط"
+
+# ================= DECISION =================
+decision = "انتظار"
+reason = "حماية رأس المال"
+
+if not high_news and ai_conf >= 55:
+    if trend == "صاعد" and price > ma_m15 and rsi_m5 > 50 and not bull_trap:
+        decision = "شراء"
+        reason = "ترند صاعد + تأكيد M15/M5"
+    elif trend == "هابط" and price < ma_m15 and rsi_m5 < 50 and not bear_trap:
+        decision = "بيع"
+        reason = "ترند هابط + ضغط بيعي"
+
+# ================= SESSION STATE =================
+if "trade" not in st.session_state:
+    st.session_state.trade = None
+
+# ================= HEADER =================
+st.markdown("## 🟡 Gold Dakoush AI")
+st.caption("Institutional • AI • News-Aware • Trap-Proof")
+
+c1,c2,c3,c4,c5 = st.columns(5)
+c1.markdown(f"<div class='panel'><div>السعر</div><div class='big'>{price:.2f}</div></div>", unsafe_allow_html=True)
+c2.markdown(f"<div class='panel yellow'><div>RSI M15</div><div class='big'>{rsi_m15:.1f}</div></div>", unsafe_allow_html=True)
+c3.markdown(f"<div class='panel'><div>ATR</div><div class='big'>{atr_v:.2f}</div></div>", unsafe_allow_html=True)
+c4.markdown(f"<div class='panel'><div>الجلسة</div><div class='big'>{session}</div></div>", unsafe_allow_html=True)
+c5.markdown(f"<div class='panel'><div>AI</div><div class='big'>{ai_conf}%</div></div>", unsafe_allow_html=True)
+
+st.info(f"📊 القرار: **{decision}** | {reason} | {' • '.join(ai_notes) if ai_notes else 'سوق مستقر'}")
+
+# ================= TRADE LOGIC =================
+trade = st.session_state.trade
+
+if decision in ["شراء","بيع"] and trade is None:
+    entry = price
+    sl = entry - atr_v if decision=="شراء" else entry + atr_v
+    tp1 = entry + atr_v if decision=="شراء" else entry - atr_v
+    tp2 = entry + atr_v*2 if decision=="شراء" else entry - atr_v*2
+    tp3 = entry + atr_v*3 if decision=="شراء" else entry - atr_v*3
+
     st.session_state.trade = {
-        "type": decision, "entry": price,
-        "tp1": price + dist if "BUY" in decision else price - dist,
-        "tp2": price + dist*2 if "BUY" in decision else price - dist*2,
-        "tp3": price + dist*3 if "BUY" in decision else price - dist*3,
-        "sl": price - dist if "BUY" in decision else price + dist
+        "dir": decision,
+        "entry": entry,
+        "sl_base": sl,
+        "sl_now": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "tp3": tp3,
+        "hit_tp1": False
     }
+    browser_alert(f"📌 صفقة {decision} مؤكدة – Gold Dakoush AI")
 
-if st.session_state.trade:
-    t = st.session_state.trade
-    st.markdown("---")
-    st.markdown("### 🎯 Signal Strategy | استراتيجية الصفقة")
-    
-    row1 = st.columns(3)
-    row1[0].markdown(f"<div class='entry-box'>Entry Point | نقطة الدخول<br><b style='font-size:22px'>{t['entry']:.2f}</b></div>", unsafe_allow_html=True)
-    row1[1].markdown(f"<div class='sl-box'>Initial SL | وقف الخسارة<br><b style='font-size:22px'>{t['sl']:.2f}</b></div>", unsafe_allow_html=True)
-    
-    # الوقف المتحرك الديناميكي
-    tsl = t['entry'] if (("BUY" in t['type'] and price > t['tp1']) or ("SELL" in t['type'] and price < t['tp1'])) else t['sl']
-    row1[2].markdown(f"<div style='background:#332b00; padding:10px; border-radius:8px; border:1px solid #ffaa00; color:#ffaa00;'>Trailing SL | الوقف المتحرك<br><b style='font-size:22px'>{tsl:.2f}</b></div>", unsafe_allow_html=True)
+trade = st.session_state.trade
 
-    st.markdown("<br>", unsafe_allow_html=True)
-    row2 = st.columns(3)
-    row2[0].markdown(f"<div class='tp-box'>Target 1 | هدف ١<br><b>{t['tp1']:.2f}</b></div>", unsafe_allow_html=True)
-    row2[1].markdown(f"<div class='tp-box'>Target 2 | هدف ٢<br><b>{t['tp2']:.2f}</b></div>", unsafe_allow_html=True)
-    row2[2].markdown(f"<div class='tp-box'>Target 3 | هدف ٣<br><b>{t['tp3']:.2f}</b></div>", unsafe_allow_html=True)
+if trade:
+    st.markdown("### 📌 حالة الصفقة")
 
-    if st.button("Close Recommendation | إغلاق"): st.session_state.trade = None
+    a,b,c,d,e = st.columns(5)
+    a.markdown(f"<div class='badge blue'>Entry<br>{trade['entry']:.2f}</div>", unsafe_allow_html=True)
+    b.markdown(f"<div class='badge green'>TP1<br>{trade['tp1']:.2f}</div>", unsafe_allow_html=True)
+    c.markdown(f"<div class='badge green'>TP2<br>{trade['tp2']:.2f}</div>", unsafe_allow_html=True)
+    d.markdown(f"<div class='badge green'>TP3<br>{trade['tp3']:.2f}</div>", unsafe_allow_html=True)
+    e.markdown(f"<div class='badge red'>SL<br>{trade['sl_now']:.2f}</div>", unsafe_allow_html=True)
 
-# ================= القائمة الجانبية =================
-st.sidebar.header("🧠 AI Monitoring")
-st.sidebar.write(f"H1 Trend: {trend_h1}")
-st.sidebar.write(f"M15 Trend: {trend_m15}")
-st.sidebar.write(f"M5 RSI: {rsi_m5:.1f}")
-st.sidebar.markdown("---")
-st.sidebar.caption("Dakoush Gold AI")
+    if trade["dir"]=="شراء":
+        if price >= trade["tp1"] and not trade["hit_tp1"]:
+            trade["sl_now"] = trade["entry"]
+            trade["hit_tp1"] = True
+            browser_alert("🔐 TP1 تحقق – SL إلى الدخول")
+
+        if price <= trade["sl_now"]:
+            browser_alert("❌ خروج – إدارة مخاطر")
+            st.session_state.trade = None
+
+    if trade and trade["dir"]=="بيع":
+        if price <= trade["tp1"] and not trade["hit_tp1"]:
+            trade["sl_now"] = trade["entry"]
+            trade["hit_tp1"] = True
+            browser_alert("🔐 TP1 تحقق – SL إلى الدخول")
+
+        if price >= trade["sl_now"]:
+            browser_alert("❌ خروج – إدارة مخاطر")
+            st.session_state.trade = None
