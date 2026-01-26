@@ -4,4 +4,5 @@ yfinance
 requests
 google-generativeai
 pytz
+MetaTrader5
 
